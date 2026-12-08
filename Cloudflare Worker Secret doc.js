@@ -1,6 +1,7 @@
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
+// src/config.js
 var Config = {
   SharePath: "s",
   // 分享路径
@@ -13,24 +14,24 @@ var Config = {
   Max_countdown: 10080,
   // 最长倒计时（分钟），-1表示不限制，1440是一天，10080是一周，43200是一个月，525600是一年
   HmacKey: "\u98CE\u4E4B\u6687\u60F3",
-  // HMAC密钥，用于请求签名验证
+  // HMAC密钥，用于请求签名验证；密钥随页面脚本下发，仅作为轻量防滥用手段，不构成机密
   HomePageCacheDuration: 36e5,
   // 首页内存缓存时间（毫秒），1小时 = 3600000
-  BrowserCacheDuration: 86400
+  BrowserCacheDuration: 86400,
   // 浏览器缓存时间（秒），1天 = 86400
+  MaxBodySize: 512 * 1024
+  // 请求体大小上限（字符数）；前端密文是 Base64 ASCII，1 字符约等于 1 字节
 };
 
+// src/utils/response.js
 var createResponse = /* @__PURE__ */ __name((body, status = 200, contentType = "text/html; charset=UTF-8", extraHeaders = {}) => new Response(body, {
   status,
   headers: { "Content-Type": contentType, ...extraHeaders }
 }), "createResponse");
 var createJSONResponse = /* @__PURE__ */ __name((data, status = 200) => createResponse(JSON.stringify(data), status, "application/json; charset=UTF-8"), "createJSONResponse");
 var createHTMLResponse = /* @__PURE__ */ __name((html, status = 200, cacheSeconds = 0) => {
-  const headers = { "Content-Type": "text/html; charset=UTF-8" };
-  if (cacheSeconds > 0) {
-    headers["Cache-Control"] = `public, max-age=${cacheSeconds}`;
-  }
-  return createResponse(html, status, "text/html; charset=UTF-8", headers);
+  const headers = cacheSeconds > 0 ? { "Cache-Control": `public, max-age=${cacheSeconds}` } : { "Cache-Control": "no-store" };
+  return createResponse(html, status, void 0, headers);
 }, "createHTMLResponse");
 var createRedirectResponse = /* @__PURE__ */ __name((location = "/") => createResponse("404", 302, "text/plain; charset=UTF-8", { Location: location }), "createRedirectResponse");
 var createForbiddenResponse = /* @__PURE__ */ __name(() => createResponse("", 403, "text/plain; charset=UTF-8"), "createForbiddenResponse");
@@ -38,7 +39,112 @@ var ERROR_MESSAGES = {
   NOT_FOUND: '\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F\u6216\u5DF2\u88AB\u9500\u6BC1\uFF0C<a href="/"><strong>\u8FD4\u56DE\u9996\u9875</strong></a>\u3002',
   INVALID_DATA: '\u6587\u6863\u6570\u636E\u65E0\u6548\uFF0C<a href="/"><strong>\u8FD4\u56DE\u9996\u9875</strong></a>\u3002'
 };
+var createErrorPage = /* @__PURE__ */ __name((errorMessage, renderHTML2) => createHTMLResponse(renderHTML2(errorMessage, true, null, true, null, "")), "createErrorPage");
 
+// src/utils/crypto.js
+async function verifyHmacSignature(message, signature, key) {
+  try {
+    if (typeof message !== "string" || typeof signature !== "string" || typeof key !== "string") {
+      return false;
+    }
+    if (!/^[0-9a-f]{64}$/.test(signature)) return false;
+    const encoder = new TextEncoder();
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(key),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    const signatureBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      signatureBytes[i] = parseInt(signature.slice(i * 2, i * 2 + 2), 16);
+    }
+    return await crypto.subtle.verify("HMAC", cryptoKey, signatureBytes, encoder.encode(message));
+  } catch {
+    return false;
+  }
+}
+__name(verifyHmacSignature, "verifyHmacSignature");
+function generateUUIDv7() {
+  const randomBytes = new Uint8Array(10);
+  crypto.getRandomValues(randomBytes);
+  const uuid = new Uint8Array(16);
+  let ts = Date.now();
+  for (let i = 5; i >= 0; i--) {
+    uuid[i] = ts % 256;
+    ts = Math.floor(ts / 256);
+  }
+  uuid[6] = 112 | randomBytes[0] & 15;
+  uuid[7] = randomBytes[1];
+  uuid[8] = 128 | randomBytes[2] & 63;
+  uuid.set(randomBytes.slice(3), 9);
+  const hex = Array.from(uuid, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+__name(generateUUIDv7, "generateUUIDv7");
+
+// src/handlers/auth.js
+async function verifyRequestSignature(body, token) {
+  if (!token || !body || body.trim() === "") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed.requestId !== "string" || !parsed.requestId) return null;
+  return await verifyHmacSignature(body, token, Config.HmacKey) ? parsed : null;
+}
+__name(verifyRequestSignature, "verifyRequestSignature");
+
+// src/utils/validation.js
+var isValidString = /* @__PURE__ */ __name((val) => typeof val === "string" && val.trim() !== "", "isValidString");
+var isValidNumber = /* @__PURE__ */ __name((val) => {
+  if (typeof val === "number") return Number.isFinite(val);
+  if (typeof val === "string" && val.trim() !== "") return Number.isFinite(Number(val));
+  return false;
+}, "isValidNumber");
+function validateInput(markdown, views, expiration) {
+  if (!isValidString(markdown)) return "\u8BF7\u8F93\u5165\u6587\u6863\u5185\u5BB9";
+  if (!isValidNumber(views) || Number(views) < 1) return "\u67E5\u770B\u6B21\u6570\u9700\u4E3A 1 \u6216\u4EE5\u4E0A\uFF081=\u9605\u540E\u5373\u711A\uFF0C\u226510000=\u65E0\u9650\u6B21\uFF09";
+  if (!isValidNumber(expiration) || Number(expiration) < 1) return "\u8BF7\u8F93\u5165\u6B63\u786E\u7684\u6709\u6548\u671F";
+  return null;
+}
+__name(validateInput, "validateInput");
+function processViews(views, maxTimes) {
+  const viewsInt = Math.floor(Number(views));
+  if (viewsInt === 1) return viewsInt;
+  return maxTimes === -1 ? viewsInt >= 1e4 ? -1 : viewsInt : Math.min(viewsInt, maxTimes);
+}
+__name(processViews, "processViews");
+function processExpiration(expiration, maxCountdown) {
+  const expirationInt = Math.floor(Number(expiration));
+  const now = Date.now();
+  if (maxCountdown === -1) {
+    return now + expirationInt * 60 * 1e3;
+  }
+  const effectiveExpiration = expirationInt < 1 || expirationInt > maxCountdown ? maxCountdown : expirationInt;
+  return now + effectiveExpiration * 60 * 1e3;
+}
+__name(processExpiration, "processExpiration");
+function formatRemainingTime(ms) {
+  if (ms === void 0 || ms === null || !Number.isFinite(ms)) return "\u4E0D\u5B58\u5728";
+  const totalSeconds = Math.max(0, Math.floor(ms / 1e3));
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor(totalSeconds % 86400 / 3600);
+  const minutes = Math.floor(totalSeconds % 3600 / 60);
+  const seconds = totalSeconds % 60;
+  const parts = [];
+  if (days) parts.push(days + "\u5929");
+  if (days || hours) parts.push(hours + "\u65F6");
+  parts.push(minutes + "\u5206");
+  if (!days) parts.push(seconds + "\u79D2");
+  return parts.join(" ");
+}
+__name(formatRemainingTime, "formatRemainingTime");
+
+// src/utils/docId.js
 var crc32Table = (() => {
   const table = [];
   for (let i = 0; i < 256; i++) {
@@ -51,6 +157,7 @@ var crc32Table = (() => {
   return table;
 })();
 function crc32(str) {
+  if (typeof str !== "string") return 0;
   let crc = 0 ^ -1;
   for (let i = 0, len = str.length; i < len; i++) {
     crc = crc >>> 8 ^ crc32Table[(crc ^ str.charCodeAt(i)) & 255];
@@ -59,103 +166,18 @@ function crc32(str) {
 }
 __name(crc32, "crc32");
 function generateDocIdWithCrc(docId) {
+  if (!docId || typeof docId !== "string") return "";
   return `${docId}${crc32(docId).toString(16).padStart(8, "0")}`;
 }
 __name(generateDocIdWithCrc, "generateDocIdWithCrc");
 function validateAndExtractDocId(docIdWithCrc) {
-  if (docIdWithCrc.length < 8) return null;
+  if (!docIdWithCrc || typeof docIdWithCrc !== "string" || docIdWithCrc.length < 8) return null;
   const crc = docIdWithCrc.slice(-8);
   const docId = docIdWithCrc.slice(0, -8);
+  if (!docId) return null;
   return crc === crc32(docId).toString(16).padStart(8, "0") ? docId : null;
 }
 __name(validateAndExtractDocId, "validateAndExtractDocId");
-async function generateHmacSignature(message, key) {
-  const encoder = new TextEncoder();
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(key),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signature = await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(message));
-  return Array.from(new Uint8Array(signature)).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-__name(generateHmacSignature, "generateHmacSignature");
-async function verifyHmacSignature(message, signature, key) {
-  try {
-    return signature === await generateHmacSignature(message, key);
-  } catch {
-    return false;
-  }
-}
-__name(verifyHmacSignature, "verifyHmacSignature");
-
-async function verifyRequestSignature(request) {
-  const token = request.headers.get("X-Signature");
-  if (!token) return false;
-  const body = await request.text();
-  let requestId;
-  try {
-    requestId = JSON.parse(body).requestId;
-  } catch {
-    return false;
-  }
-  return requestId ? await verifyHmacSignature(body, token, Config.HmacKey) : false;
-}
-__name(verifyRequestSignature, "verifyRequestSignature");
-
-function validateInput(markdown, views, expiration) {
-  if (!markdown || markdown === "") return "\u8BF7\u8F93\u5165\u6587\u6863\u5185\u5BB9";
-  if (!views || views === "" || views < 0) return "\u8BF7\u8F93\u5165\u23F3\u6B63\u786E\u7684\u67E5\u770B\u6B21\u6570";
-  if (parseInt(views) === 0) return "\u23F3\u67E5\u770B\u6B21\u6570\u4E0D\u80FD\u4E3A0\uFF081=\u9605\u540E\u5373\u711A, \u226510000=\u65E0\u9650\u6B21\uFF09";
-  if (!expiration || expiration === "" || expiration < 0) return "\u8BF7\u8F93\u5165\u23F2\uFE0F\u6B63\u786E\u7684\u6709\u6548\u671F";
-  return null;
-}
-__name(validateInput, "validateInput");
-function processViews(views, maxTimes) {
-  const viewsInt = parseInt(views);
-  if (viewsInt === 0 || viewsInt === 1) return viewsInt;
-  return maxTimes === -1 ? viewsInt >= 1e4 ? -1 : viewsInt : Math.min(viewsInt, maxTimes);
-}
-__name(processViews, "processViews");
-function processExpiration(expiration, maxCountdown) {
-  const expirationMs = parseInt(expiration);
-  const now = Date.now();
-  if (maxCountdown === -1) {
-    return now + expirationMs * 60 * 1e3;
-  }
-  const effectiveExpiration = expirationMs < 1 || expirationMs > maxCountdown ? maxCountdown : expirationMs;
-  return now + effectiveExpiration * 60 * 1e3;
-}
-__name(processExpiration, "processExpiration");
-function formatRemainingTime(ms) {
-  if (ms === void 0 || isNaN(ms) || ms === "") return "\u4E0D\u5B58\u5728";
-  const totalSeconds = Math.floor(ms / 1e3);
-  return `${Math.floor(totalSeconds / 60)}\u5206 ${totalSeconds % 60}\u79D2`;
-}
-__name(formatRemainingTime, "formatRemainingTime");
-
-function generateUUIDv7() {
-  const timestamp = Date.now();
-  const timestampBytes = new Uint8Array(8);
-  let ts = timestamp;
-  for (let i = 7; i >= 0; i--) {
-    timestampBytes[i] = ts & 255;
-    ts >>= 8;
-  }
-  const randomBytes = new Uint8Array(10);
-  crypto.getRandomValues(randomBytes);
-  const uuid = new Uint8Array(16);
-  uuid.set(timestampBytes.slice(2), 0);
-  uuid[6] = 112 | randomBytes[0] & 15;
-  uuid[7] = randomBytes[1];
-  uuid[8] = 128 | randomBytes[2] & 63;
-  uuid.set(randomBytes.slice(3), 9);
-  const hex = Array.from(uuid, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-__name(generateUUIDv7, "generateUUIDv7");
 async function generateHashId() {
   const timestamp = Date.now().toString();
   const randomBytes = new Uint8Array(64);
@@ -177,811 +199,414 @@ async function generateDocId(shareidControl) {
 }
 __name(generateDocId, "generateDocId");
 
-var getCommonFunctions = /* @__PURE__ */ __name(() => `
-    const HMAC_KEY = '${Config.HmacKey}';
-    const generateHmacSignature = async (message, key) => {
-      const encoder = new TextEncoder();
-      const cryptoKey = await crypto.subtle.importKey(
-        'raw',
-        encoder.encode(key),
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-      );
-      const signature = await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(message));
-      return Array.from(new Uint8Array(signature)).map(b => b.toString(16).padStart(2, '0')).join('');
-    };
-    const generateRequestId = async () => {
-      const timestamp = Date.now().toString();
-      const randomBytes = new Uint8Array(16);
-      crypto.getRandomValues(randomBytes);
-      const encoder = new TextEncoder();
-      const data = timestamp + String.fromCharCode(...randomBytes);
-      const hashBuffer = await crypto.subtle.digest('SHA-256', encoder.encode(data));
-      return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
-    };
-    const sendSignedRequest = async (url, data) => {
-      const requestId = await generateRequestId();
-      const body = JSON.stringify({ ...data, requestId });
-      const token = await generateHmacSignature(body, HMAC_KEY);
-      
-      return fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Signature': token
-        },
-        body: body
-      });
-    };
-    
-    const debounce = (func, wait) => {
-      let timeout;
-      return (...args) => {
-        clearTimeout(timeout);
-        timeout = setTimeout(() => func.apply(this, args), wait);
-      };
-    };
+// src/templates/icons.js
+var svg = /* @__PURE__ */ __name((s, p) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">${p}</svg>`, "svg");
+var S = {
+  eye: svg(14, '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeOff: svg(14, '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>'),
+  clock: svg(14, '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'),
+  lock: svg(14, '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'),
+  lockOpen: svg(14, '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>'),
+  shuffle: svg(14, '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>'),
+  link: svg(18, '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>'),
+  copy: svg(14, '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  check: svg(14, '<polyline points="20 6 9 17 4 12"/>'),
+  alert: svg(14, '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>'),
+  trash: svg(14, '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>'),
+  edit: svg(14, '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>'),
+  sun: '<svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>',
+  moon: '<svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+};
 
-    const setTheme = (isDark) => {
-      const root = document.documentElement;
-      root.style.setProperty('--bg-color', isDark ? '#0d1117' : '#fff');
-      root.style.setProperty('--text-color', isDark ? '#c9d1d9' : '#24292e');
-      root.style.setProperty('--link-color', isDark ? '#58a6ff' : '#0366d6');
-      root.style.setProperty('--border-color', isDark ? '#30363d' : '#e1e4e8');
-      root.style.setProperty('--code-bg-color', isDark ? '#161b22' : '#f6f8fa');
-      document.getElementById('highlight-theme-light').disabled = isDark;
-      document.getElementById('highlight-theme-dark').disabled = !isDark;
-    };
+// src/templates/styles.js
+var MD = `h1,h2,h3,h4,h5,h6{margin-top:24px;margin-bottom:16px;font-weight:600;line-height:1.3}
+h1{font-size:2em;border-bottom:1px solid var(--border);padding-bottom:.3em}
+h2{font-size:1.5em;border-bottom:1px solid var(--border);padding-bottom:.3em}
+h3{font-size:1.25em}
+h4{font-size:1em}
+h5{font-size:.875em}
+h6{font-size:.85em;color:var(--text-light)}
+p{margin:0 0 16px}
+ul,ol{margin:0 0 16px;padding-left:1.6em}
+li{margin:.3em 0}
+blockquote{margin:0 0 16px;padding:2px 0 2px 14px;color:var(--text-light);border-left:1px solid var(--border)}
+pre{position:relative;background:var(--code-block-bg);border:1px solid var(--border);border-radius:var(--radius-md);padding:16px;overflow-x:auto;margin:0 0 16px;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,monospace;font-size:.85em;line-height:1.6}
+code{background:var(--code-bg);padding:.18em .38em;border-radius:var(--radius-sm);font-size:.875em;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,monospace}
+pre code{background:transparent;border:0;padding:0;font-size:1em}
+table{border-collapse:collapse;margin:0 0 16px;width:100%;display:block;overflow-x:auto}
+th,td{padding:8px 14px;border:1px solid var(--border);text-align:left}
+th{background:var(--table-head);font-weight:600}
+tr:nth-child(2n){background:var(--table-stripe)}
+a{color:var(--primary);text-decoration:none;word-break:break-word}
+a:hover{text-decoration:underline;text-underline-offset:2px}
+img{max-width:100%;height:auto}
+hr{border:0;height:1px;background:var(--border);margin:24px 0}
+kbd{background:var(--code-bg);border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:inset 0 -1px 0 var(--border);padding:.2em .4em;font-size:.85em;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,monospace}`;
+var CSS = `*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--primary:#2563eb;--primary-dark:#1d4ed8;--primary-contrast:#fff;--primary-soft:#eff6ff;--text:#1e293b;--text-light:#475569;--text-muted:#64748b;--placeholder:#64748b;--bg:#fff;--bg-alt:#f8fafc;--border:#e2e8f0;--danger:#dc2626;--danger-bg:#dc2626;--danger-bg-hover:#b91c1c;--success-bg:#15803d;--code-bg:#eef2f7;--code-block-bg:#f1f5f9;--table-head:#eef2f7;--table-stripe:#f1f5f9;--focus-ring:rgba(37,99,235,.35);--selection:rgba(37,99,235,.18);--radius-sm:6px;--radius-md:10px;--radius-lg:16px;--transition:.2s ease;--control-h:38px;--control-h-sm:30px;--control-h-lg:46px;--card-max:1200px}
+[data-theme="dark"]{--primary:#60a5fa;--primary-dark:#3b82f6;--primary-contrast:#0b1220;--primary-soft:rgba(96,165,250,.14);--text:#e2e8f0;--text-light:#cbd5e1;--text-muted:#94a3b8;--placeholder:#94a3b8;--bg:#0f172a;--bg-alt:#1e293b;--border:#334155;--danger:#f87171;--danger-bg:#dc2626;--danger-bg-hover:#b91c1c;--success-bg:#15803d;--code-bg:#0b1220;--code-block-bg:#0b1220;--table-head:#172033;--table-stripe:#172033;--focus-ring:rgba(96,165,250,.45);--selection:rgba(96,165,250,.3);color-scheme:dark}
+html{font-size:16px;scroll-behavior:smooth;color-scheme:light}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;background:linear-gradient(135deg,var(--bg),var(--bg-alt));color:var(--text);min-height:100vh;visibility:hidden;position:relative;display:flex;flex-direction:column;align-items:center;overflow-x:hidden}
+::selection{background:var(--selection);color:var(--text)}
+input,textarea{caret-color:var(--primary)}
+input::placeholder,textarea::placeholder{color:var(--placeholder)}
+body::before{content:'';position:fixed;top:-30%;right:-15%;width:600px;height:600px;background:radial-gradient(circle,rgba(37,99,235,.06),transparent 70%);border-radius:50%;pointer-events:none;z-index:0}
+body::after{content:'';position:fixed;bottom:-20%;left:-10%;width:500px;height:500px;background:radial-gradient(circle,rgba(6,182,212,.05),transparent 70%);border-radius:50%;pointer-events:none;z-index:0}
+[data-theme="dark"] body::before{background:radial-gradient(circle,rgba(96,165,250,.08),transparent 70%)}
+[data-theme="dark"] body::after{background:radial-gradient(circle,rgba(34,211,238,.06),transparent 70%)}
+.main-card{width:94%;max-width:var(--card-max);margin:2.5vh auto;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:0 8px 40px rgba(0,0,0,.08);display:flex;flex-direction:column;position:relative;z-index:1}
+.doc-card{max-width:1040px}
+.app-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 24px 0}
+.brand-group{display:flex;align-items:center;gap:14px;min-width:0;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;min-width:0;color:var(--text);font-size:.9375rem;font-weight:600;white-space:nowrap}
+.brand-mark{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:var(--primary-soft);color:var(--primary);flex-shrink:0}
+.brand-mark svg{width:15px;height:15px}
+.theme-toggle{position:relative;display:inline-flex;flex-shrink:0}
+.theme-toggle input{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.theme-toggle label{display:flex;align-items:center;justify-content:center;width:var(--control-h);height:var(--control-h);background:var(--bg-alt);border:1px solid var(--border);border-radius:var(--radius-md);cursor:pointer;color:var(--text-light);transition:background var(--transition),border-color var(--transition),color var(--transition)}
+.theme-toggle label:hover{border-color:var(--primary);color:var(--primary)}
+.theme-toggle .icon-sun,.theme-toggle .icon-moon{width:18px;height:18px}
+.theme-toggle .icon-moon{display:none}
+.theme-toggle input:checked+label .icon-sun{display:none}
+.theme-toggle input:checked+label .icon-moon{display:block}
+.card-content{flex:1;display:flex;flex-direction:column;padding:20px 24px 24px}
+.tagline{margin:0;font-size:.8125rem;font-weight:500;line-height:1.4;color:var(--text-muted);white-space:nowrap}
+.form-section{display:flex;flex-direction:column;gap:16px}
+.editor-container{position:relative;height:300px;display:flex;flex-direction:column;flex-shrink:0}
+.editor-area{flex:1;min-height:0;padding:16px 16px 8px;background:var(--bg-alt);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-lg) var(--radius-lg) 0 0;font-size:.9375rem;line-height:1.65;transition:border-color var(--transition),box-shadow var(--transition);overflow-y:auto;outline:none;word-wrap:break-word;white-space:pre-wrap;resize:none}
+.editor-area:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--focus-ring)}
+.editor-area::placeholder{color:var(--placeholder)}
+.editor-area.preview-mode{background:var(--bg-alt);color:var(--text);padding:16px!important;white-space:normal;line-height:1.75}
+.editor-footer{height:44px;display:flex;justify-content:space-between;align-items:center;padding:0 16px;background:var(--bg-alt);border:1px solid var(--border);border-top:none;border-radius:0 0 var(--radius-lg) var(--radius-lg)}
+.char-count{font-size:.8125rem;color:var(--text-muted)}
+.options-row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.opt-group{display:flex;align-items:center;gap:12px}
+.opt-group label{display:flex;align-items:center;gap:6px;font-size:.875rem;color:var(--text-light);white-space:nowrap}
+.opt-group label svg{color:var(--text-muted)}
+.opt-group input,.pwd-input-wrap input,.pwd-input-group input{flex:1;min-width:0;height:var(--control-h);padding:0 14px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-md);font-size:.9375rem;transition:border-color var(--transition),box-shadow var(--transition);box-shadow:0 1px 2px rgba(15,23,42,.03)}
+.opt-group input:focus,.pwd-input-wrap input:focus,.pwd-input-group input:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px var(--focus-ring)}
+.pwd-row{display:flex;align-items:center;gap:12px}
+.pwd-row>label{display:flex;align-items:center;gap:6px;font-size:.875rem;color:var(--text-light);white-space:nowrap}
+.pwd-row>label svg,.pwd-input-group svg{color:var(--text-muted)}
+.pwd-input-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:8px}
+.pwd-actions{display:flex;gap:4px;flex-shrink:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:var(--control-h);padding:0 16px;font-size:.875rem;font-weight:600;line-height:1;border:none;border-radius:var(--radius-md);cursor:pointer;transition:background var(--transition),color var(--transition),border-color var(--transition),box-shadow var(--transition)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--primary);color:var(--primary-contrast);box-shadow:0 4px 12px rgba(37,99,235,.25)}
+.btn-primary:hover:not(:disabled){background:var(--primary-dark);box-shadow:0 8px 22px rgba(37,99,235,.3)}
+[data-theme="dark"] .btn-primary{box-shadow:0 4px 12px rgba(96,165,250,.18)}
+[data-theme="dark"] .btn-primary:hover:not(:disabled){box-shadow:0 8px 22px rgba(96,165,250,.24)}
+.btn-secondary{background:var(--bg-alt);color:var(--text);border:1px solid var(--border)}
+.btn-secondary:hover:not(:disabled){border-color:var(--primary);color:var(--primary)}
+.btn-danger{background:var(--danger-bg);color:#fff;box-shadow:0 4px 12px rgba(220,38,38,.22)}
+.btn-danger:hover:not(:disabled){background:var(--danger-bg-hover);box-shadow:0 8px 22px rgba(220,38,38,.28)}
+.btn-ghost{background:transparent;color:var(--text-light);height:auto;padding:8px 12px;font-weight:500}
+.btn-ghost:hover{background:var(--bg-alt);color:var(--text)}
+.btn-sm{height:var(--control-h-sm);padding:6px 10px;font-size:.75rem}
+.btn-lg{height:var(--control-h-lg);padding:0 24px;font-size:1rem;border-radius:12px}
+.btn-block{width:100%}
+.pwd-actions .btn,.pwd-input-group .btn{width:var(--control-h);height:var(--control-h);padding:0;flex-shrink:0}
+.link-container{display:none;align-items:center;gap:12px;padding:16px 20px;background:var(--bg-alt);border:1px solid var(--border);border-radius:var(--radius-md)}
+.link-container svg{color:var(--primary);flex-shrink:0}
+.link-label{font-size:.875rem;color:var(--text-light);white-space:nowrap;font-weight:500}
+.link-text{flex:1;min-width:0;background:none;border:0;padding:0;font:inherit;font-size:.875rem;color:var(--primary);word-break:break-all;text-align:left;cursor:pointer;transition:opacity var(--transition)}
+.link-text:hover{opacity:.8}
+.notification{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(100px);display:flex;align-items:center;gap:10px;padding:14px 22px;max-width:min(92vw,440px);background:var(--success-bg);color:#fff;border-radius:var(--radius-md);font-size:.9375rem;font-weight:500;line-height:1.45;box-shadow:0 10px 30px rgba(21,128,61,.28);opacity:0;pointer-events:none;transition:transform var(--transition),opacity var(--transition);z-index:1000}
+.notification.show{transform:translateX(-50%) translateY(0);opacity:1}
+.notification.error{background:var(--danger-bg);box-shadow:0 10px 30px rgba(220,38,38,.25)}
+.notification .notif-icon{display:flex;flex-shrink:0}
+.notification .notif-err{display:none}
+.notification.error .notif-ok{display:none}
+.notification.error .notif-err{display:flex}
+.notification svg{width:16px;height:16px}
+.footer{padding:16px;text-align:center}
+.footer p{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 10px;margin:0;font-size:.8125rem;color:var(--text-muted)}
+.footer-meta{white-space:nowrap}
+.footer a{color:var(--primary);text-decoration:none;font-weight:500}
+.footer a:hover{text-decoration:underline}
+.doc-header{margin-bottom:16px}
+.doc-info-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 18px;background:var(--bg-alt);border:1px solid var(--border);border-radius:var(--radius-md);flex-wrap:wrap}
+.info-stats{display:flex;align-items:center;gap:12px 20px;flex-wrap:wrap}
+.stat-item{display:flex;align-items:center;gap:6px;font-size:.875rem;color:var(--text-light)}
+.stat-item svg{color:var(--text-muted)}
+.action-btns{display:flex;gap:8px}
+.pwd-bar{display:flex;align-items:center;gap:12px;margin-top:12px;padding:14px 18px;background:var(--bg-alt);border:1px solid var(--border);border-radius:var(--radius-md)}
+.pwd-input-group{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
+.pwd-input-group input{height:var(--control-h);padding:0 12px;background:var(--bg)}
+.markdown-body{padding:24px;background:var(--bg-alt);border:1px solid var(--border);border-radius:var(--radius-lg);overflow-y:auto;color:var(--text);max-height:70vh;font-size:1rem;line-height:1.75;overflow-wrap:break-word}
+.markdown-body>*:first-child,.editor-area.preview-mode>*:first-child{margin-top:0!important}
+.markdown-body>*:last-child,.editor-area.preview-mode>*:last-child{margin-bottom:0!important}
+${MD}
+pre code.hljs{background:transparent;padding:0;overflow:visible}
+.markdown-body pre:hover .copy-btn,.editor-area.preview-mode pre:hover .copy-btn{opacity:1}
+.copy-btn{position:absolute;top:8px;right:8px;width:32px;height:32px;display:flex;align-items:center;justify-content:center;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-light);cursor:pointer;opacity:0;transition:opacity var(--transition),background var(--transition),color var(--transition)}
+.copy-btn:hover,.copy-btn:focus-visible{opacity:1;background:var(--bg-alt);color:var(--text)}
+.error-message{color:var(--danger);font-weight:500}
+.decrypt-hint{color:var(--text-light);font-style:italic}
+.loading-spinner{width:16px;height:16px;border:2px solid rgba(255,255,255,.3);border-top-color:currentColor;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.confirm-overlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(15,23,42,.5);z-index:900}
+.confirm-overlay.show{display:flex;animation:fadeIn .2s ease}
+.confirm-dialog{width:min(420px,100%);padding:24px;background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:0 20px 60px rgba(0,0,0,.25);animation:dialogIn .2s ease}
+.confirm-dialog h3{margin:0 0 10px;font-size:1.125rem;line-height:1.4;color:var(--text)}
+.confirm-dialog p{margin:0 0 20px;font-size:.9375rem;line-height:1.6;color:var(--text-light)}
+.confirm-actions{display:flex;justify-content:flex-end;gap:10px}
+.confirm-actions .btn{min-width:96px}
+[data-theme="dark"] .confirm-overlay{background:rgba(2,6,23,.65)}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes dialogIn{from{opacity:0;transform:translateY(12px) scale(.98)}to{opacity:1;transform:none}}
+.btn:focus-visible,.copy-btn:focus-visible,.link-text:focus-visible,.theme-toggle input:focus-visible+label{outline:3px solid var(--focus-ring);outline-offset:2px}
+.footer a:focus-visible{outline:3px solid var(--focus-ring);outline-offset:3px;border-radius:2px}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:var(--text-muted)}
+@media(hover:none){.copy-btn{opacity:.8}}
+@media(max-width:768px){:root{--control-h:44px;--control-h-sm:34px;--control-h-lg:50px}.main-card{width:98%;margin:1vh auto}.app-bar{padding:12px 16px 0;gap:10px}.brand-group{gap:10px}.tagline{font-size:.75rem}.card-content{padding:16px}.brand{font-size:.875rem}.brand-mark{width:26px;height:26px}.theme-toggle label{width:var(--control-h);height:var(--control-h)}.editor-container{height:250px}.options-row{grid-template-columns:1fr}.pwd-row{flex-direction:column;align-items:stretch}.pwd-row>label{margin-bottom:4px}.doc-info-bar{flex-direction:column;align-items:stretch}.info-stats{justify-content:center}.action-btns{justify-content:center}.action-btns .btn{flex:1}.pwd-bar{flex-direction:column}.pwd-input-group{width:100%}.markdown-body{max-height:none;padding:18px}.confirm-actions{flex-direction:column-reverse}.confirm-actions .btn{width:100%}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}`;
 
-    const formatRemainingTime = (ms) => {
-      if (ms === undefined || isNaN(ms) || ms === "") return '\u4E0D\u5B58\u5728';
-      const totalSeconds = Math.floor(ms / 1000);
-      return Math.floor(totalSeconds / 60) + '\u5206 ' + (totalSeconds % 60) + '\u79D2';
-    };
+// src/templates/scripts.js
+var getCommon = /* @__PURE__ */ __name(() => `
+const HMAC_KEY=${JSON.stringify(Config.HmacKey).replace(/</g, "\\u003c")};
+const genHmac=async(m,k)=>{const e=new TextEncoder(),c=await crypto.subtle.importKey('raw',e.encode(k),{name:'HMAC',hash:'SHA-256'},false,['sign']);return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',c,e.encode(m)))).map(b=>b.toString(16).padStart(2,'0')).join('')};
+const genReqId=async()=>{const d=Date.now().toString()+String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)));return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(d)))).map(b=>b.toString(16).padStart(2,'0')).join('')};
+const togglePwd=id=>{const el=document.getElementById(id);if(!el)return;const show=el.getAttribute('type')==='password';el.setAttribute('type',show?'text':'password');const btn=el.parentElement.querySelector('button:last-child');if(btn)btn.innerHTML=show?'${S.eyeOff}':'${S.eye}'};
+const sendReq=async(u,d)=>{const r=await genReqId(),b=JSON.stringify({...d,requestId:r});return fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Signature':await genHmac(b,HMAC_KEY)},body:b})};
+const debounce=(f,w)=>{let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>f.apply(this,a),w)}};
+const setTheme=d=>{document.documentElement.setAttribute('data-theme',d?'dark':'light');const l=document.getElementById('hl-light'),k=document.getElementById('hl-dark');if(l)l.disabled=d;if(k)k.disabled=!d};
+const fmtTime=ms=>{if(ms===undefined||ms===null||isNaN(ms))return'\u4E0D\u5B58\u5728';const s=Math.max(0,Math.floor(ms/1000));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),sec=s%60;const p=[];if(d)p.push(d+'\u5929');if(d||h)p.push(h+'\u65F6');p.push(m+'\u5206');if(!d)p.push(sec+'\u79D2');return p.join(' ')};
+const deriveKey=async(p,s)=>{const e=new TextEncoder();return await crypto.subtle.deriveKey({name:'PBKDF2',salt:e.encode(s),iterations:500000,hash:'SHA-256'},await crypto.subtle.importKey('raw',e.encode(p),{name:'PBKDF2'},false,['deriveKey']),{name:'AES-GCM',length:256},false,['encrypt','decrypt'])};
+const decompress=async d=>{const s=new DecompressionStream('deflate-raw'),w=s.writable.getWriter();const done=new Response(s.readable).arrayBuffer();try{await w.write(new Uint8Array(d));w.close()}catch(e){w.abort(e)}return new TextDecoder().decode(await done)};
+const escHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const escAttr=s=>escHtml(s).replace(/"/g,'&quot;');
+const safeUrl=u=>{try{const p=new URL(u,location.href);return p.protocol==='http:'||p.protocol==='https:'?u:'#'}catch(e){return '#'}};
+const b64ToBytes=s=>{const d=atob(String(s).replace(/-/g,'+').replace(/_/g,'/'));const b=new Uint8Array(d.length);for(let i=0;i<d.length;i++)b[i]=d.charCodeAt(i);return b};
+const cfgMarked=()=>{const r=new marked.Renderer();r.link=function({href,title,tokens}){return '<a href="'+escAttr(safeUrl(href))+'"'+(title?' title="'+escAttr(title)+'"':'')+' target="_blank" rel="noopener noreferrer">'+this.parser.parseInline(tokens)+'</a>'};r.image=({href,title,text})=>'<img src="'+escAttr(safeUrl(href))+'" alt="'+escAttr(text)+'"'+(title?' title="'+escAttr(title)+'"':'')+'>';r.html=({text})=>escHtml(text);marked.setOptions({gfm:true,breaks:true,renderer:r})};
+const addCopyBtns=()=>{document.querySelectorAll('pre').forEach(p=>{if(p.querySelector('.copy-btn'))return;const code=p.querySelector('code');if(!code)return;const b=document.createElement('button');b.className='copy-btn';b.innerHTML='${S.copy}';b.addEventListener('click',()=>{if(!navigator.clipboard||!navigator.clipboard.writeText){showNotif('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236','error');return}navigator.clipboard.writeText(code.innerText).then(()=>{b.innerHTML='${S.check}';setTimeout(()=>b.innerHTML='${S.copy}',2000)}).catch(()=>showNotif('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236','error'))});p.appendChild(b)})};
+const showNotif=(m,type)=>{const el=document.getElementById('notification'),tx=document.getElementById('notificationText');if(!el)return;tx.textContent=m||'\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F';el.classList.toggle('error',type==='error');el.classList.add('show');clearTimeout(showNotif.t);showNotif.t=setTimeout(()=>el.classList.remove('show'),2000)};
+const renderMd=(c,id)=>{const el=document.getElementById(id);if(!el)return;if(typeof marked==='undefined'){el.textContent=c;return}cfgMarked();el.innerHTML=marked.parse(c);if(window.hljs)hljs.highlightAll();addCopyBtns()};
+const themeToggle=document.getElementById('theme-toggle-checkbox');let savedTheme=null;try{savedTheme=localStorage.getItem('theme')}catch(e){}const prefersDark=savedTheme?savedTheme==='dark':window.matchMedia?.('(prefers-color-scheme: dark)').matches;if(themeToggle){themeToggle.checked=prefersDark;setTheme(prefersDark);themeToggle.addEventListener('change',e=>{setTheme(e.target.checked);try{localStorage.setItem('theme',e.target.checked?'dark':'light')}catch(err){}})};
+`, "getCommon");
+var getDocFuncs = /* @__PURE__ */ __name((markdown, isError, remainingTime, docId, usePasswordEncryption) => `
+const isErr=${isError},usePwd=${usePasswordEncryption},encData=${JSON.stringify(markdown).replace(/</g, "\\u003c")};
+let origMd='',decrypted=false;
+const decrypt=async(urlkey,pwd=null)=>{const d=atob(encData),c=new Uint8Array(d.split('').map(ch=>ch.charCodeAt(0)));const k=pwd?await deriveKey(pwd,btoa(String.fromCharCode(...urlkey))):await crypto.subtle.importKey('raw',urlkey,{name:'AES-GCM'},false,['decrypt']);return await decompress(await crypto.subtle.decrypt({name:'AES-GCM',iv:c.slice(0,12)},k,c.slice(12)))};
+const getUrlkey=()=>{const h=window.location.hash.substring(1);if(!h)throw new Error('\u7F3A\u5C11\u89E3\u5BC6\u5BC6\u94A5');return b64ToBytes(h)};
+const handleDec=c=>{origMd=c;decrypted=true;renderMd(c,'markdown-container')};
+const showErr=m=>{document.getElementById('markdown-container').innerHTML='<p class="error-message">'+m+'</p>'};
+const decryptDoc=async()=>{const p=(document.getElementById('sharePassword')?.value||'').trim();if(!p){showNotif('\u8BF7\u8F93\u5165\u5BC6\u7801','error');return}try{handleDec(await decrypt(getUrlkey(),p))}catch(e){showNotif('\u89E3\u5BC6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u5BC6\u7801\u662F\u5426\u6B63\u786E','error')}};
+document.getElementById('sharePassword')?.addEventListener('keypress',e=>{if(e.key==='Enter')decryptDoc()});
+if(!isErr){setTimeout(()=>{if(decrypted)return;if(usePwd){document.getElementById('markdown-container').innerHTML='<p class="decrypt-hint">\u8BF7\u8F93\u5165\u5BC6\u7801\u8FDB\u884C\u89E3\u5BC6</p>'}else{(async()=>{try{handleDec(await decrypt(getUrlkey()))}catch(e){showErr(e&&e.message==='\u7F3A\u5C11\u89E3\u5BC6\u5BC6\u94A5'?e.message:'\u89E3\u5BC6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u94FE\u63A5\u662F\u5426\u5B8C\u6574')}})()}},3000)}
+async function copyDocument(){if(${isError})return;if(!origMd){showNotif('\u6587\u6863\u5C1A\u672A\u89E3\u5BC6\u5B8C\u6210','error');return}try{await navigator.clipboard.writeText(origMd);showNotif('\u6587\u6863\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F')}catch(e){showNotif('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236','error')}}
+const destroyOverlay=document.getElementById('destroyOverlay');
+let destroyTrigger=null;
+const openDestroyConfirm=()=>{if(${isError}||!destroyOverlay)return;destroyTrigger=document.activeElement;destroyOverlay.classList.add('show');const b=document.getElementById('destroyConfirmBtn');if(b)b.focus()};
+const closeDestroyConfirm=()=>{if(!destroyOverlay)return;destroyOverlay.classList.remove('show');if(destroyTrigger&&destroyTrigger.focus)destroyTrigger.focus()};
+destroyOverlay?.addEventListener('click',e=>{if(e.target===destroyOverlay)closeDestroyConfirm()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDestroyConfirm()});
+async function confirmDestruction(){if(${isError})return;const btn=document.getElementById('destroyConfirmBtn');if(btn){btn.disabled=true;btn.textContent='\u9500\u6BC1\u4E2D...'}try{const d=await(await sendReq(${JSON.stringify("/" + Config.DeletePath + "/" + docId).replace(/</g, "\\u003c")},{})).json();if(d.success){location.reload();return}showNotif('\u9500\u6BC1\u6587\u6863\u65F6\u51FA\u9519','error')}catch(e){showNotif('\u9500\u6BC1\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5','error')}if(btn){btn.disabled=false;btn.textContent='\u786E\u8BA4\u9500\u6BC1'}}
+const remTime=${remainingTime};const remTimeEl=document.getElementById('remaining-time');if(remTimeEl&&remTime>0){const deadline=Date.now()+remTime;remTimeEl.textContent='\u5269\u4F59\u65F6\u95F4: '+fmtTime(remTime);const timer=setInterval(()=>{const left=deadline-Date.now();if(left<=0){clearInterval(timer);remTimeEl.textContent='\u5269\u4F59\u65F6\u95F4: 0\u5206 0\u79D2';location.reload();return}remTimeEl.textContent='\u5269\u4F59\u65F6\u95F4: '+fmtTime(left)},1000)};
+`, "getDocFuncs");
+var getHomeFuncs = /* @__PURE__ */ __name(() => `
+const copyLink=debounce(()=>{const t=document.getElementById('link').textContent;if(!navigator.clipboard||!navigator.clipboard.writeText){showNotif('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236','error');return}navigator.clipboard.writeText(t).then(()=>showNotif()).catch(()=>showNotif('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u590D\u5236','error'))},300);
+const bufToB64=buf=>{const b=buf instanceof Uint8Array?buf:new Uint8Array(buf);let s='';for(let i=0;i<b.length;i+=0x8000)s+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000));return btoa(s)};
+const bufToB64Url=buf=>bufToB64(buf).split('+').join('-').split('/').join('_').replace(/=+$/,'');
+const compress=async t=>{const s=new CompressionStream('deflate-raw'),w=s.writable.getWriter();const done=new Response(s.readable).arrayBuffer();try{await w.write(new TextEncoder().encode(t));w.close()}catch(e){w.abort(e)}return await done};
+const encrypt=async(plaintext,urlkey,pwd=null,salt=null)=>{const nonce=crypto.getRandomValues(new Uint8Array(12)),compressed=await compress(plaintext);const k=pwd&&salt?await deriveKey(pwd,salt):await crypto.subtle.importKey('raw',urlkey,{name:'AES-GCM'},false,['encrypt']);const enc=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},k,compressed);const combined=new Uint8Array(nonce.length+enc.byteLength);combined.set(nonce,0);combined.set(new Uint8Array(enc),nonce.length);return bufToB64(combined)};
+let isPreview=false;
+const updateCount=()=>{const t=document.getElementById('editorArea'),el=document.getElementById('charCount');if(t&&el)el.textContent=t.value?t.value.length:0};
+const togglePreview=()=>{const ea=document.getElementById('editorArea'),pt=document.getElementById('previewToggle');if(!ea||!pt)return;if(!isPreview&&typeof marked==='undefined'){showNotif('Markdown \u7EC4\u4EF6\u672A\u52A0\u8F7D','error');return}isPreview=!isPreview;if(isPreview){cfgMarked();const preview=document.createElement('div');preview.className='editor-area preview-mode';preview.innerHTML=marked.parse(ea.value);if(window.hljs)hljs.highlightAll();addCopyBtns();ea.style.display='none';ea.parentNode.insertBefore(preview,ea);pt.innerHTML='${S.edit}\u7F16\u8F91'}else{const preview=document.querySelector('.editor-area.preview-mode');if(preview)preview.remove();ea.style.display='';pt.innerHTML='${S.eye}\u9884\u89C8'}};
+const createDoc=debounce(async()=>{const md=document.getElementById('editorArea').value,views=document.getElementById('views').value,exp=document.getElementById('expiration').value,pwd=document.getElementById('password').value.trim(),btn=document.querySelector('button[onclick="createDoc()"]');if(!md||md.trim()===""){showNotif('\u8BF7\u8F93\u5165\u6587\u6863\u5185\u5BB9','error');return}btn.disabled=true;btn.innerHTML='<span class="loading-spinner"></span>\u751F\u6210\u4E2D...';try{const urlkey=crypto.getRandomValues(new Uint8Array(32)),enc=pwd?await encrypt(md,urlkey,pwd,bufToB64(urlkey)):await encrypt(md,urlkey);const res=await sendReq('/submit',{views,expiration:exp,usePasswordEncryption:!!pwd,markdown:enc}),d=await res.json().catch(()=>({error:'\u8BF7\u6C42\u5931\u8D25('+res.status+')'}));if(d.error){showNotif(d.error,'error')}else{document.getElementById('link').textContent=d.link+'#'+bufToB64Url(urlkey);document.getElementById('linkContainer').style.display='flex';copyLink()}}catch(err){showNotif('\u52A0\u5BC6\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5','error')}finally{btn.disabled=false;btn.innerHTML='${S.link}\u751F\u6210\u7AEF\u5230\u7AEF\u52A0\u5BC6\u94FE\u63A5'}},300);
+const genPwd=(id,len=20)=>{const c='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+',r=crypto.getRandomValues(new Uint8Array(len));const el=document.getElementById(id);if(el)el.value=Array.from(r).map(b=>c.charAt(b%c.length)).join('')};
+document.getElementById('editorArea')?.addEventListener('input',updateCount);
+updateCount();
+`, "getHomeFuncs");
 
-    const encodeBase64 = (txt_md) => btoa(String.fromCharCode(...new TextEncoder().encode(txt_md)));
-
-    const decodeBase64 = (txt_md) => {
-      const decodedtxt_md = atob(txt_md);
-      return new TextDecoder().decode(new Uint8Array(decodedtxt_md.split('').map(char => char.charCodeAt(0))));
-    };
-
-    const generateRandomPassword = (inputId, length = 20) => {
-      const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+';
-      let password = '';
-      const randomBytes = new Uint8Array(length);
-      crypto.getRandomValues(randomBytes);
-      for (let i = 0; i < length; i++) {
-        password += charset.charAt(randomBytes[i] % charset.length);
-      }
-      const passwordInput = document.getElementById(inputId);
-      if (passwordInput) passwordInput.value = password;
-    };
-
-    const togglePasswordVisibility = (inputId) => {
-      const passwordInput = document.getElementById(inputId);
-      if (!passwordInput) return;
-      const type = passwordInput.getAttribute('type') === 'password' ? 'text' : 'password';
-      passwordInput.setAttribute('type', type);
-      const button = passwordInput.parentElement.querySelector('button:last-child');
-      if (button) button.textContent = type === 'password' ? '\u663E\u793A' : '\u9690\u85CF';
-    };
-
-    const deriveKey = async (password, salt) => {
-      const encoder = new TextEncoder();
-      const keyMaterial = await crypto.subtle.importKey(
-        'raw', encoder.encode(password), { name: 'PBKDF2' }, false, ['deriveKey']
-      );
-      return await crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt: encoder.encode(salt), iterations: 500000, hash: 'SHA-256' },
-        keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
-      );
-    };
-
-    const decompress = async (compressedData) => {
-      const stream = new DecompressionStream('deflate-raw');
-      const writer = stream.writable.getWriter();
-      writer.write(new Uint8Array(compressedData));
-      writer.close();
-      return new TextDecoder().decode(await new Response(stream.readable).arrayBuffer());
-    };
-
-    const configureMarked = () => {
-      const renderer = new marked.Renderer();
-      renderer.link = ({ href, title, text }) => {
-        const titleAttr = title ? ' title="' + title + '"' : '';
-        return '<a href="' + href + '"' + titleAttr + ' target="_blank" rel="noopener noreferrer">' + text + '</a>';
-      };
-      marked.setOptions({
-        gfm: true, breaks: true, headerIds: false,
-        renderer: renderer,
-        highlight: (code, lang) => {
-          const language = hljs.getLanguage(lang) ? lang : 'plaintext';
-          return hljs.highlight(code, { language }).value;
-        }
-      });
-    };
-
-    const themeToggle = document.getElementById('theme-toggle-checkbox');
-    const savedTheme = localStorage.getItem('theme');
-    const prefersDark = savedTheme ? savedTheme === 'dark' : window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-    themeToggle.checked = prefersDark;
-    setTheme(prefersDark);
-    themeToggle.addEventListener('change', (e) => {
-      const isDark = e.target.checked;
-      setTheme(isDark);
-      localStorage.setItem('theme', isDark ? 'dark' : 'light');
-    });
-  `, "getCommonFunctions");
-var getDocPageFunctions = /* @__PURE__ */ __name((markdown, isError, remainingTime, remainingViews, docId, usePasswordEncryption) => `
-    const isErrorPage = ${isError};
-    const usePasswordEncryption = ${usePasswordEncryption};
-    let originalMarkdownContent = '';
-
-    const decrypt = async (encryptedData, urlkey, password = null) => {
-      try {
-        const decoded = atob(encryptedData);
-        const combined = new Uint8Array(decoded.split('').map(char => char.charCodeAt(0)));
-        const nonce = combined.slice(0, 12);
-        const ciphertext = combined.slice(12);
-        
-        const cryptoKey = password 
-          ? await deriveKey(password, btoa(String.fromCharCode(...urlkey)))
-          : await crypto.subtle.importKey('raw', urlkey, { name: 'AES-GCM' }, false, ['decrypt']);
-        
-        const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, cryptoKey, ciphertext);
-        return await decompress(decrypted);
-      } catch (error) {
-        throw new Error('\u89E3\u5BC6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u5BC6\u7801\u662F\u5426\u6B63\u786E');
-      }
-    };
-
-    const decryptDocument = async () => {
-      const password = document.getElementById('sharePassword').value;
-      if (!password) { alert('\u8BF7\u8F93\u5165\u5BC6\u7801'); return; }
-      
-      try {
-        const hash = window.location.hash.substring(1);
-        if (!hash) throw new Error('\u7F3A\u5C11\u89E3\u5BC6\u5BC6\u94A5');
-        
-        const urlkey = new Uint8Array(atob(hash).split('').map(char => char.charCodeAt(0)));
-        const encryptedData = ${JSON.stringify(markdown)};
-        const decryptedMarkdown = await decrypt(encryptedData, urlkey, password);
-        
-        originalMarkdownContent = decryptedMarkdown;
-        configureMarked();
-        document.getElementById('markdown-container').innerHTML = marked.parse(decryptedMarkdown);
-        hljs.highlightAll();
-        addCopyButtons();
-      } catch (error) {
-        document.getElementById('markdown-container').innerHTML = '<p><strong><span style="color: #ff0000;">' + error.message + '</span></strong></p>';
-      }
-    };
-
-    document.getElementById('sharePassword')?.addEventListener('keypress', (e) => {
-      if (e.key === 'Enter') decryptDocument();
-    });
-
-    const addCopyButtons = () => {
-      document.querySelectorAll('pre').forEach(pre => {
-        const copyBtn = document.createElement('button');
-        copyBtn.className = 'copy-btn';
-        copyBtn.textContent = 'Copy';
-        copyBtn.addEventListener('click', () => {
-          navigator.clipboard.writeText(pre.querySelector('code').innerText).then(() => {
-            copyBtn.textContent = 'Copied!';
-            setTimeout(() => copyBtn.textContent = 'Copy', 2000);
-          });
-        });
-        pre.appendChild(copyBtn);
-      });
-    };
-
-    const renderMarkdown = debounce(async () => {
-      try {
-        const encryptedData = ${JSON.stringify(markdown)};
-        if (!encryptedData) throw new Error('\u6587\u6863\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F');
-        
-        const hash = window.location.hash.substring(1);
-        if (!hash) throw new Error('\u7F3A\u5C11\u89E3\u5BC6\u5BC6\u94A5');
-        
-        const urlkey = new Uint8Array(atob(hash).split('').map(char => char.charCodeAt(0)));
-        const decryptedMarkdown = await decrypt(encryptedData, urlkey);
-        
-        originalMarkdownContent = decryptedMarkdown;
-        configureMarked();
-        document.getElementById('markdown-container').innerHTML = marked.parse(decryptedMarkdown);
-        hljs.highlightAll();
-        addCopyButtons();
-      } catch (error) {
-        document.getElementById('markdown-container').innerHTML = '<p><strong><span style="color: #ff0000;">' + error.message + '</span></strong></p>';
-      }
-    }, 300);
-
-    if (!isErrorPage) {
-      setTimeout(() => {
-        if (usePasswordEncryption) {
-          document.getElementById('markdown-container').innerHTML = '<p><strong><span style="color: #ff0000;">\u8BF7\u8F93\u5165\u5BC6\u7801\u8FDB\u884C\u89E3\u5BC6\u3002</span></strong></p>';
-        } else {
-          renderMarkdown();
-        }
-      }, 3000);
-    }
-
-    async function copyDocument() {
-      if (${isError}) return;
-      try {
-        await navigator.clipboard.writeText(originalMarkdownContent);
-        const notification = document.createElement('div');
-        notification.className = 'notification';
-        notification.textContent = '\u2705\u6587\u6863\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F';
-        document.body.appendChild(notification);
-        notification.style.display = 'block';
-        setTimeout(() => {
-          notification.style.display = 'none';
-          setTimeout(() => document.body.removeChild(notification), 300);
-        }, 2000);
-      } catch (error) {}
-    }
-
-    async function confirmDestruction() {
-      if (${isError}) return;
-      const response = await sendSignedRequest('/${Config.DeletePath}/${docId}', {});
-      const data = await response.json();
-      if (data.success) {
-        location.reload();
-      } else {
-        document.getElementById('markdown-container').innerHTML = '<p><strong><span style="color: #ff0000;">\u9500\u6BC1\u6587\u6863\u65F6\u51FA\u9519</span></strong></p>';
-      }
-    }
-
-    let remainingTime = ${remainingTime};
-    const remainingTimeElement = document.getElementById('remaining-time');
-    const updateRemainingTime = () => {
-      if (remainingTime !== 0) {
-        remainingTime -= 1000;
-        if (remainingTime < 0) {
-          remainingTime = 0;
-          clearInterval(timerInterval);
-          location.reload();
-        }
-        remainingTimeElement.textContent = ' \u23F1\uFE0F\u5269\u4F59\u65F6\u95F4: ' + formatRemainingTime(remainingTime);
-      }
-    };
-    updateRemainingTime();
-    const timerInterval = setInterval(updateRemainingTime, 1000);
-  `, "getDocPageFunctions");
-var getHomePageFunctions = /* @__PURE__ */ __name(() => `
-    const showNotification = () => {
-      const notification = document.getElementById('notification');
-      notification.style.display = 'block';
-      setTimeout(() => notification.style.display = 'none', 2000);
-    };
-
-    const copyLink = debounce(() => {
-      navigator.clipboard.writeText(document.getElementById('link').textContent).then(showNotification);
-    }, 300);
-
-    const generateUrlkey = async () => crypto.getRandomValues(new Uint8Array(32));
-    const generateNonce = () => crypto.getRandomValues(new Uint8Array(12));
-
-    const compress = async (text) => {
-      const encoder = new TextEncoder();
-      const stream = new CompressionStream('deflate-raw');
-      const writer = stream.writable.getWriter();
-      writer.write(encoder.encode(text));
-      writer.close();
-      return await new Response(stream.readable).arrayBuffer();
-    };
-
-    const encrypt = async (plaintext, urlkey, password = null, salt = null) => {
-      const nonce = generateNonce();
-      const compressedData = await compress(plaintext);
-      
-      const cryptoKey = password && salt
-        ? await deriveKey(password, salt)
-        : await crypto.subtle.importKey('raw', urlkey, { name: 'AES-GCM' }, false, ['encrypt']);
-      
-      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, cryptoKey, compressedData);
-      const combined = new Uint8Array(nonce.length + encrypted.byteLength);
-      combined.set(nonce, 0);
-      combined.set(new Uint8Array(encrypted), nonce.length);
-      return btoa(String.fromCharCode(...combined));
-    };
-
-    const createDocument = debounce(async () => {
-      const markdown = document.getElementById('markdownText').value;
-      const views = document.getElementById('views').value;
-      const expiration = document.getElementById('expiration').value;
-      const password = document.getElementById('password').value;
-      const submitButton = document.querySelector('button[onclick="createDocument()"]');
-      
-      if (!markdown || markdown.trim() === "") { alert('\u8BF7\u8F93\u5165\u6587\u6863\u5185\u5BB9'); return; }
-      
-      submitButton.disabled = true;
-      submitButton.textContent = '\u751F\u6210\u4E2D...';
-
-      try {
-        const urlkey = await generateUrlkey();
-        let encryptedContent;
-        let usePasswordEncryption = false;
-        
-        if (password) {
-          usePasswordEncryption = true;
-          encryptedContent = await encrypt(markdown, urlkey, password, btoa(String.fromCharCode(...urlkey)));
-        } else {
-          encryptedContent = await encrypt(markdown, urlkey);
-        }
-        
-        const response = await sendSignedRequest('/submit', {
-          views, expiration, usePasswordEncryption, markdown: encryptedContent
-        });
-        
-        const data = await response.json();
-        if (data.error) {
-          alert(data.error);
-        } else {
-          const urlkeyBase64 = btoa(String.fromCharCode(...urlkey));
-          document.getElementById('link').textContent = data.link + '#' + urlkeyBase64;
-          document.getElementById('linkContainer').style.display = 'flex';
-          copyLink();
-        }
-      } catch (error) {
-        alert('\u52A0\u5BC6\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5: ' + error.message);
-      } finally {
-        submitButton.disabled = false;
-        submitButton.textContent = '\u751F\u6210\u7AEF\u5230\u7AEF\u52A0\u5BC6\u94FE\u63A5\u{1F517}';
-      }
-    }, 300);
-
-    let isPreviewMode = false;
-    
-    const renderPreview = debounce(() => {
-      configureMarked();
-      document.getElementById('previewContent').innerHTML = marked.parse(document.getElementById('markdownText').value);
-      hljs.highlightAll();
-    }, 300);
-    
-    const togglePreview = () => {
-      const previewContainer = document.getElementById('previewContainer');
-      const previewToggle = document.getElementById('previewToggle');
-      const markdownText = document.getElementById('markdownText');
-      
-      isPreviewMode = !isPreviewMode;
-      
-      if (isPreviewMode) {
-        renderPreview();
-        previewContainer.style.display = 'block';
-        markdownText.style.display = 'none';
-        previewToggle.textContent = '\u7F16\u8F91';
-      } else {
-        previewContainer.style.display = 'none';
-        markdownText.style.display = 'block';
-        previewToggle.textContent = '\u9884\u89C8';
-      }
-    };
-    
-    document.getElementById('markdownText').addEventListener('input', () => {
-      if (isPreviewMode) renderPreview();
-    });
-
-    const updateCharCount = () => {
-      const textarea = document.getElementById('markdownText');
-      const charCount = document.getElementById('charCount');
-      if (textarea && charCount) charCount.textContent = textarea.value.length;
-    };
-    updateCharCount();
-  `, "getHomePageFunctions");
-var getDocPageContent = /* @__PURE__ */ __name((markdown, isError, remainingTime, remainingViews, docId, usePasswordEncryption) => `
-    <div class="doc-header" style="margin-bottom: 8px; margin-top: 40px;">
-      <div class="doc-header-row" style="display: flex; align-items: center; gap: 8px;">
-        <div class="info-block" style="flex: 1; display: flex; align-items: center; justify-content: space-between; background-color: var(--code-bg-color); border: 1px solid var(--border-color); border-radius: 4px; padding: 4px 8px; height: 32px; box-sizing: border-box;">
-          <div style="display: flex; gap: 15px;">
-            <p style="margin: 0; font-size: 13px; line-height: 24px;">\u23F3\u5269\u4F59\u67E5\u770B\u6B21\u6570: ${remainingViews === -1 ? "\u65E0\u9650" : remainingViews === null ? "\u4E0D\u5B58\u5728" : remainingViews}</p>
-            <p id="remaining-time" style="margin: 0; font-size: 13px; line-height: 24px;"> \u23F1\uFE0F\u5269\u4F59\u65F6\u95F4: ${formatRemainingTime(remainingTime)}</p>
-          </div>
-          <div style="display: flex; gap: 6px;">
-            <button ${isError ? 'disabled="disabled"' : ""} onclick="copyDocument()" style="background-color: #1E90FF; padding: 3px 8px; margin: 0; height: 24px; font-size: 12px;">\u590D\u5236\u6587\u6863</button>
-            <button ${isError ? 'disabled="disabled"' : ""} onclick="confirmDestruction()" style="background-color: #ff0000; padding: 3px 8px; margin: 0; height: 24px; font-size: 12px;">\u9500\u6BC1\u6587\u6863</button>
-          </div>
-        </div>
-        
-        ${usePasswordEncryption ? `
-        <div class="password-block" style="flex: 1; display: flex; align-items: center; gap: 6px; background-color: var(--code-bg-color); border: 1px solid var(--border-color); border-radius: 4px; padding: 4px 8px; height: 32px; box-sizing: border-box;">
-          <label for="sharePassword" style="margin: 0; flex-shrink: 0; font-size: 13px; color: var(--text-color); line-height: 24px;">\u{1F512} \u5BC6\u7801\uFF1A</label>
-          <div style="flex: 1; position: relative; display: flex; align-items: center;">
-            <input type="password" id="sharePassword" placeholder="\u8F93\u5165\u5BC6\u7801\u89E3\u5BC6\u6587\u6863" style="width: 100%; height: 24px; margin: 0; padding: 2px 60px 2px 8px; font-size: 13px;">
-            <div style="position: absolute; right: 5px; top: 50%; transform: translateY(-50%);">
-              <button type="button" onclick="togglePasswordVisibility('sharePassword')" style="background-color: #1E90FF; padding: 2px 6px; font-size: 11px; width: auto; height: auto; margin: 0;">\u663E\u793A</button>
-            </div>
-          </div>
-          <button ${isError ? 'disabled="disabled"' : ""} onclick="decryptDocument()" style="background-color: #1E90FF; padding: 3px 8px; width: auto; white-space: nowrap; height: 24px; margin: 0; font-size: 12px;">\u89E3\u5BC6</button>
-        </div>
-        ` : ""}
-      </div>
-
-      <style>
-        @media (max-width: 768px) {
-          .doc-header { margin-top: 35px; }
-          .doc-header-row { flex-direction: column; }
-          .info-block, .password-block { width: 100%; flex: none; }
-          .info-block { flex-wrap: wrap; height: auto; min-height: 32px; }
-        }
-      </style>
+// src/templates/html.js
+var getDocContent = /* @__PURE__ */ __name((markdown, remainingViews, remainingTime, isError, usePasswordEncryption) => `
+<div class="doc-header">
+  <div class="doc-info-bar">
+    <div class="info-stats">
+      <div class="stat-item">${S.eye}<span>\u5269\u4F59\u67E5\u770B: ${remainingViews === -1 ? "\u65E0\u9650" : remainingViews === null ? "\u4E0D\u5B58\u5728" : remainingViews}</span></div>
+      <div class="stat-item">${S.clock}<span id="remaining-time">\u5269\u4F59\u65F6\u95F4: ${formatRemainingTime(remainingTime)}</span></div>
     </div>
-    <article class="markdown-body" id="markdown-container">${isError ? `${markdown}` : '<p><strong><span style="color: #ff0000;">\u{1F510}\u6B63\u5728\u7AEF\u5230\u7AEF\u89E3\u5BC6\u6587\u6863</span></strong></p>'}</article>
-  `, "getDocPageContent");
-var getHomePageContent = /* @__PURE__ */ __name(() => `
-    <div class="header-section" style="text-align: center; margin-bottom: 8px; flex-shrink: 0;">
-      <p style="margin: 0; font-size: 16px; color: var(--text-color); opacity: 0.8;">\u8BA9\u4F60\u7684\u79D8\u5BC6\u5728\u2601\uFE0F\u98DE\u4E00\u4F1A \u2708\uFE0F</p>
+    <div class="action-btns">
+      <button ${isError ? "disabled" : ""} onclick="copyDocument()" class="btn btn-primary">${S.copy}\u590D\u5236\u6587\u6863</button>
+      <button ${isError ? "disabled" : ""} onclick="openDestroyConfirm()" class="btn btn-danger">${S.trash}\u9500\u6BC1\u6587\u6863</button>
     </div>
-
-    <div class="form-section" style="flex: 1; display: flex; flex-direction: column; min-height: 0;">
-      <div class="form-group" style="margin-bottom: 8px; flex: 1; display: flex; flex-direction: column; min-height: 0;">
-        <div class="editor-wrapper" style="position: relative; flex: 1; min-height: 300px;">
-          <textarea id="markdownText" class="editor-box" placeholder="\u8BF7\u8F93\u5165\u4F60\u7684\u79D8\u5BC6\u{1F4C4}\uFF0C\u652F\u6301 MarkDown \u683C\u5F0F\u3002" maxlength="100000" oninput="updateCharCount()"></textarea>
-          <div style="position: absolute; bottom: 5px; right: 5px; font-size: 12px; color: var(--text-color); opacity: 0.7; z-index: 5;">
-            <span id="charCount">0</span>/100000
-          </div>
-          <button type="button" id="previewToggle" onclick="togglePreview()" style="background-color: #1E90FF; position: absolute; top: 5px; right: 5px; padding: 4px 8px; font-size: 12px; width: auto; z-index: 10; margin: 0;">\u9884\u89C8</button>
-          <div id="previewContainer" class="editor-box" style="display: none; background-color: var(--bg-color); border: 1px solid var(--border-color); padding: 10px;">
-            <article class="markdown-body" id="previewContent" style="height: 100%; overflow-y: auto;"></article>
-          </div>
-        </div>
-      </div>
-
-      <div class="options-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 0; flex-shrink: 0;">
-        <div class="form-group" style="display: flex; align-items: center; gap: 6px; height: 38px; margin-bottom: 0;">
-          <label for="views" style="margin: 0; flex-shrink: 0; font-size: 14px; color: var(--text-color); line-height: 38px;">\u231B \u67E5\u770B\u6B21\u6570\uFF1A</label>
-          <div style="flex: 1; position: relative; display: flex; align-items: center;">
-            <input type="number" id="views" value="1" min="1" max="10000" step="1" oninput="this.value = this.value.replace(/[^0-9]/g, '')" style="width: 100%; height: 32px; margin: 0;">
-          </div>
-        </div>
-
-        <div class="form-group" style="display: flex; align-items: center; gap: 6px; height: 38px; margin-bottom: 0;">
-          <label for="expiration" style="margin: 0; flex-shrink: 0; font-size: 14px; color: var(--text-color); line-height: 38px;">\u23F2\uFE0F \u6709\u6548\u671F\uFF1A</label>
-          <div style="flex: 1; position: relative; display: flex; align-items: center;">
-            <input type="number" id="expiration" value="1440" min="1" step="1" oninput="this.value = this.value.replace(/[^0-9]/g, '')" style="width: 100%; height: 32px; margin: 0;">
-          </div>
-          <small style="flex-shrink: 0; font-size: 12px; color: var(--text-color); opacity: 0.7; line-height: 38px; margin: 0;">\u5206\u949F</small>
-        </div>
-      </div>
-
-      <div class="password-section" style="margin-top: 8px; margin-bottom: 0; height: 38px; flex-shrink: 0;">
-        <div style="display: flex; align-items: center; gap: 6px; height: 100%;">
-          <label for="password" style="margin: 0; flex-shrink: 0; font-size: 14px; color: var(--text-color); line-height: 38px;">\u{1F512} \u5BC6\u7801\uFF1A</label>
-          <div style="flex: 1; position: relative; display: flex; align-items: center;">
-            <input type="password" id="password" placeholder="\u53EF\u9009\uFF0C\u8BBE\u7F6E\u5BC6\u7801\u52A0\u5BC6" style="width: 100%; height: 32px; margin: 0;">
-            <div style="position: absolute; right: 5px; top: 50%; transform: translateY(-50%); display: flex; gap: 5px;">
-              <button type="button" onclick="generateRandomPassword('password')" style="background-color: #1E90FF; padding: 2px 6px; font-size: 12px; width: auto; height: auto; margin: 0;">\u968F\u673A\u5BC6\u7801</button>
-              <button type="button" onclick="togglePasswordVisibility('password')" style="background-color: #1E90FF; padding: 2px 6px; font-size: 12px; width: auto; height: auto; margin: 0;">\u663E\u793A</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div style="margin-top: 8px; height: 38px; flex-shrink: 0;">
-        <button onclick="createDocument()" style="background-color: #1E90FF; width: 100%; height: 100%; font-size: 16px; font-weight: bold; margin: 0;">\u751F\u6210\u7AEF\u5230\u7AEF\u52A0\u5BC6\u94FE\u63A5 \u{1F517}</button>
-      </div>
-
-      <style>
-        .editor-box {
-          position: absolute;
-          top: 0;
-          left: 0;
-          width: 100%;
-          height: 100%;
-          margin: 0;
-          border-radius: 4px;
-          box-sizing: border-box;
-          overflow-y: auto;
-        }
-        #markdownText {
-          background-color: var(--bg-color);
-          color: var(--text-color);
-          border: 1px solid var(--border-color);
-          padding: 10px;
-          resize: none;
-        }
-        @media (max-width: 768px) {
-          .options-grid { grid-template-columns: 1fr; }
-          .form-section > .form-group:first-child { flex: none; height: 40vh; min-height: 200px; max-height: 400px; }
-          .editor-wrapper { min-height: auto; }
-        }
-      </style>
-
+  </div>
+  ${usePasswordEncryption ? `<div class="pwd-bar"><div class="pwd-input-group">${S.lock}<input type="password" id="sharePassword" placeholder="\u8F93\u5165\u5BC6\u7801\u89E3\u5BC6\u6587\u6863"><button type="button" onclick="togglePwd('sharePassword')" class="btn btn-ghost btn-sm">${S.eye}</button></div><button ${isError ? "disabled" : ""} onclick="decryptDoc()" class="btn btn-primary">${S.lockOpen}\u89E3\u5BC6</button></div>` : ""}
+</div>
+<article class="markdown-body" id="markdown-container">${isError ? `${markdown}` : `<p class="decrypt-hint">${usePasswordEncryption ? "\u8BF7\u8F93\u5165\u5BC6\u7801\u8FDB\u884C\u89E3\u5BC6" : "\u6B63\u5728\u7AEF\u5230\u7AEF\u89E3\u5BC6\u6587\u6863..."}</p>`}</article>
+<div class="notification" id="notification" role="status" aria-live="polite"><span class="notif-icon notif-ok">${S.check}</span><span class="notif-icon notif-err">${S.alert}</span><span id="notificationText">\u64CD\u4F5C\u5B8C\u6210</span></div>
+`, "getDocContent");
+var getDestroyOverlay = /* @__PURE__ */ __name((isError) => isError ? "" : `
+<div class="confirm-overlay" id="destroyOverlay" role="dialog" aria-modal="true" aria-labelledby="destroyTitle">
+  <div class="confirm-dialog">
+    <h3 id="destroyTitle">\u9500\u6BC1\u6587\u6863</h3>
+    <p>\u9500\u6BC1\u540E\u7ACB\u5373\u5931\u6548\u4E14\u65E0\u6CD5\u6062\u590D\uFF0C\u786E\u5B9A\u8981\u9500\u6BC1\u8FD9\u4EFD\u6587\u6863\u5417\uFF1F</p>
+    <div class="confirm-actions">
+      <button type="button" class="btn btn-secondary" onclick="closeDestroyConfirm()">\u53D6\u6D88</button>
+      <button type="button" class="btn btn-danger" id="destroyConfirmBtn" onclick="confirmDestruction()">\u786E\u8BA4\u9500\u6BC1</button>
     </div>
-
-    <div class="link-section" style="margin-top: 8px; flex-shrink: 0;">
-      <div id="linkContainer" style="background-color: var(--code-bg-color); border: 1px solid var(--border-color); border-radius: 4px; padding: 8px; display: none; align-items: flex-start; gap: 6px; flex-wrap: wrap; min-height: 38px; box-sizing: border-box;">
-        <h3 style="margin: 0; font-size: 14px; color: var(--text-color); flex-shrink: 0; line-height: 22px;">\u5206\u4EAB\u94FE\u63A5\uFF1A</h3>
-        <p id="link" onclick="copyLink()" style="margin: 0; word-wrap: break-word; color: var(--link-color); cursor: pointer; flex: 1; min-width: 0; line-height: 22px; font-size: 14px;"></p>
+  </div>
+</div>
+`, "getDestroyOverlay");
+var getHomeContent = /* @__PURE__ */ __name(() => `
+<div class="form-section">
+  <div class="editor-container">
+    <textarea id="editorArea" class="editor-area" name="secretContent" autocomplete="on" maxlength="100000" placeholder="\u8BF7\u8F93\u5165\u4F60\u7684\u79D8\u5BC6\uFF0C\u652F\u6301 Markdown \u683C\u5F0F..."></textarea>
+    <div class="editor-footer">
+      <span class="char-count"><span id="charCount">0</span> / 100000</span>
+      <button type="button" id="previewToggle" onclick="togglePreview()" class="btn btn-ghost btn-sm">${S.eye}\u9884\u89C8</button>
+    </div>
+  </div>
+  <div class="options-row">
+    <div class="opt-group"><label for="views">${S.eye}\u67E5\u770B\u6B21\u6570</label><input type="number" id="views" value="1" min="1" max="10000" step="1" oninput="this.value=this.value.replace(/[^0-9]/g,'')"></div>
+    <div class="opt-group"><label for="expiration">${S.clock}\u6709\u6548\u671F(\u5206\u949F)</label><input type="number" id="expiration" value="1440" min="1" step="1" oninput="this.value=this.value.replace(/[^0-9]/g,'')"></div>
+  </div>
+  <div class="pwd-row">
+    <label for="password">${S.lock}\u5BC6\u7801</label>
+    <div class="pwd-input-wrap">
+      <input type="password" id="password" placeholder="\u53EF\u9009\uFF0C\u8BBE\u7F6E\u5BC6\u7801\u52A0\u5BC6">
+      <div class="pwd-actions">
+        <button type="button" onclick="genPwd('password')" class="btn btn-ghost btn-sm" title="\u968F\u673A\u5BC6\u7801">${S.shuffle}</button>
+        <button type="button" onclick="togglePwd('password')" class="btn btn-ghost btn-sm" id="togglePasswordBtn" title="\u663E\u793A/\u9690\u85CF">${S.eye}</button>
       </div>
     </div>
-
-    <div class="notification" id="notification">\u2705 \u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F</div>
-
-    <div style="margin-top: auto; text-align: center; font-size: 14px; color: var(--text-color); opacity: 0.8; padding-top: 10px; border-top: 1px solid var(--border-color);">
-      <p style="margin: 0;">\u79D8\u5BC6\u6587\u6863 - \u6781\u7B80\u3001<a href="https://github.com/fzxx/Cloudflare-Worker-Secret-doc" target="_blank" rel="noopener noreferrer" style="color: var(--link-color); text-decoration: none;">\u5F00\u6E90</a>\u7AEF\u5230\u7AEF\u52A0\u5BC6\u7684\u9605\u540E\u5373\u711A\u6587\u6863\u3002 | \xA9 \u98CE\u4E4B\u6687\u60F3 | v1.5</p>
-    </div>
-  `, "getHomePageContent");
+  </div>
+  <button onclick="createDoc()" class="btn btn-primary btn-lg btn-block">${S.link}\u751F\u6210\u7AEF\u5230\u7AEF\u52A0\u5BC6\u94FE\u63A5</button>
+  <div id="linkContainer" class="link-container">${S.link}<span class="link-label">\u5206\u4EAB\u94FE\u63A5:</span><button type="button" id="link" onclick="copyLink()" class="link-text" title="\u70B9\u51FB\u590D\u5236\u94FE\u63A5"></button></div>
+</div>
+<div class="notification" id="notification" role="status" aria-live="polite"><span class="notif-icon notif-ok">${S.check}</span><span class="notif-icon notif-err">${S.alert}</span><span id="notificationText">\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F</span></div>
+`, "getHomeContent");
 function renderHTML(markdown = "", isDocPage = false, remainingViews = 0, isError = false, remainingTime = 0, docId = "", usePasswordEncryption = false) {
-  const commonFunctions = getCommonFunctions();
-  const docPageFunctions = getDocPageFunctions(markdown, isError, remainingTime, remainingViews, docId, usePasswordEncryption);
-  const homePageFunctions = getHomePageFunctions();
-  const pageContent = isDocPage ? getDocPageContent(markdown, isError, remainingTime, remainingViews, docId, usePasswordEncryption) : getHomePageContent();
-  const pageFunctions = isDocPage ? docPageFunctions : homePageFunctions;
+  const content = isDocPage ? getDocContent(markdown, remainingViews, remainingTime, isError, usePasswordEncryption) : getHomeContent();
+  const funcs = isDocPage ? getDocFuncs(markdown, isError, remainingTime, docId, usePasswordEncryption) : getHomeFuncs();
   return `<!DOCTYPE html>
 <html lang="zh">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>\u79D8\u5BC6\u6587\u6863 - Cloudflare Worker Secret doc</title>
-  <meta name="description" content="\u79D8\u5BC6\u6587\u6863 - \u7AEF\u5230\u7AEF\u52A0\u5BC6\u7684\u9605\u540E\u5373\u711A\u6587\u6863\u3002 | Secret Document - End-to-End Encrypted Self-Destructing Document.">
-  <meta name="keywords" content="\u9605\u540E\u5373\u711A, \u6587\u672C\u52A0\u5BC6, \u804A\u5929, \u5F00\u6E90, \u5B89\u5168, \u52A0\u5BC6, \u7AEF\u5230\u7AEF, \u5BC6\u6587">
-  <link rel="icon" type="image/png" href="data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAQAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPa3/ED6m/1NAnP9VQZH/VUOG/1VEff9ITnr1AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADy0/5s+q///P6D//0GV//9Civ//RID//5KCsIL0kE9V/pNHVf6UR1X+lEdV/pNHRv2SRgEAAAAAAAAAAAAAAAA7u/+pPbL//zCR5v8aZ7//PYz3/0OG//+7hoX//ZJI//6USP/+lEj//pRI//6USP/+k0dFAAAAAAAAAAAAAAAAOsL/qTy5//8ZcsD/AEaU/y+C4v9Cjf//uoiG//2TSP/+lEj//pRI//6USP/+lEj//pRHVQAAAAAAAAAAAAAAADnJ/6k7wP//Oa/4/y6R4/8/n/7/QZT//7mNh//8mUv//ppL//6aSv/+mUr//phK//6YSVUAAAAAAAAAAAAAAAA4zf5zOsf//Du8//89sf//Pqb//0qc9f/am23//aFO//6hTv/+oE7//qBN//6fTf/+nk1VAAAAAAAAAAAAAAAAAAAAAFfB4lmKsrT/8JVT/1ep5v/7pVL//alS//6oUf/+qFH//qdR//6mUf/+plD//qVQVQAAAAAAAAAAAAAAAAAAAADHsYBUb7/P/1S55/+jsqT//bBV//6wVf/9r1X//a1U//2sVP/9rFT//axT//2rU1UAAAAAAAAAAAAAAAAAAAAA+bhdU/65Wf/+uFn//rhZ//63Wf/+tlj/+7FX//mrVv/4p1b/96dV//mpVv/6q1VWAAAAAAAAAAAAAAAAAAAAAP7AXVP/wF3//8Bc//+/XP//vlz//btb//mwWf/1p1j/86FX//KfVv/zoFb/9qteVgAAAAAAAAAAAAAAAAAAAAD/x2BT/8dg///GYP//xl///8Vf//y+Xv/4uWn//tyt//7hsf/95K3/++WmxffIhQ0AAAAAAAAAAAAAAAAAAAAA/85jU//OY///zWP//81j///MYv/8xGH/+cR5//3jrv/85qr/++mmxfvopw0AAAAAAAAAAAAAAAAAAAAAAAAAAP/VZlP/1Wb//9Rm///UZv//02b//c1k//nLef/76af/+uyjxfrqow0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/22lR/9xq///baf//2mn//9pp//7XaP/51Xn/+e6gxfntoQ0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgP8AAIADAACAAwAAgAMAAIADAACAAwAAwAMAAMADAADAAwAAwAMAAMADAADABwAAwA8AAMAfAADAPwAA//8AAA==">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/github-markdown-css/5.8.1/github-markdown.min.css">
-  <link id="highlight-theme-light" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/styles/github.min.css">
-  <link id="highlight-theme-dark" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/styles/github-dark.min.css" disabled>
-  <script src="https://fastly.jsdelivr.net/npm/marked/marked.min.js"><\/script>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>\u79D8\u5BC6\u6587\u6863 - \u7AEF\u5230\u7AEF\u52A0\u5BC6\u9605\u540E\u5373\u711A</title>
+  <meta name="description" content="\u79D8\u5BC6\u6587\u6863 - \u7AEF\u5230\u7AEF\u52A0\u5BC6\u7684\u9605\u540E\u5373\u711A\u6587\u6863\u3002">
+  <meta name="keywords" content="\u9605\u540E\u5373\u711A,\u6587\u672C\u52A0\u5BC6,\u5B89\u5168,\u52A0\u5BC6,\u7AEF\u5230\u7AEF,\u5BC6\u6587">
+  <link rel="icon" type="image/png" href="data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAQAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPa3/ED6m/1NAnP9VQZH/VUOG/1VEff9ITnr1AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADy0/5s+q///P6D//0GV//9Civ//RID//5KCsIL0kE9V/pNHVf6UR1X+lEdV/pNHRv2SRgEAAAAAAAAAAAAAAAA7u/+pPbL//zCR5v8aZ7//PYz3/0OG//+7hoX//ZJI//6USP/+lEj//pRI//6USP/+k0dFAAAAAAAAAAAAAAAAOsL/qTy5//8ZcsD/AEaU/y+C4v9Cjf//uoiG//2TSP/+lEj//pRI//6USP/+lEj//pRHVQAAAAAAAAAAAAAAADnJ/6k7wP//Oa/4/y6R4v8/n/7/QZT//7mNh//8mUv//ppL//6aSv/+mUr//phK//6YSVUAAAAAAAAAAAAAAAA4zf5zOsf//Du8//89sf//Pqb//0qc9f/am23//aFO//6hTv/+oE7//qBN//6fTf/+nk1VAAAAAAAAAAAAAAAAAAAAAFfB4lmKsrT/8JVT/1ep5v/7pVL//alS//6oUf/+qFH//qdR//6mUf/+plD//qVQVQAAAAAAAAAAAAAAAAAAAADHsYBUb7/P/1S55/+jsqT//bBV//6wVf/9r1X//a1U//2sVP/9rFT//axT//2rU1UAAAAAAAAAAAAAAAAAAAAA+bhdU/65Wf/+uFn//rhZ//63Wf/+tlj/+7FX//mrVv/4p1b/96dV//mpVv/6q1VWAAAAAAAAAAAAAAAAAAAAAP7AXVP/wF3//8Bc//+/XP//vlz//btb//mwWf/1p1j/86FX//KfVv/zoFb/9qteVgAAAAAAAAAAAAAAAAAAAAD/x2BT/8dg///GYP//xl///8Vf//y+Xv/4uWn//tyt//7hsf/95K3/++WmxffIhQ0AAAAAAAAAAAAAAAAAAAAA/85jU//OY///zWP//81j///MYv/8xGH/+cR5//3jrv/85qr/++mmxfvopw0AAAAAAAAAAAAAAAAAAAAAAAAAAP/VZlP/1Wb//9Rm///UZv//02b//c1k//nLef/76af/+uyjxfrqow0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/22lR/9xq///baf//2mn//9pp//7XaP/51Xn/+e6gxfntoQ0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgP8AAIADAACAAwAAgAMAAIADAACAAwAAwAMAAMADAADAAwAAwAMAAMADAADABwAAwA8AAMAfAADAPwAA//8AAA==">
+  <link id="hl-light" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github.min.css">
+  <link id="hl-dark" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" disabled>
+  <script src="https://fastly.jsdelivr.net/npm/marked@15.0.12/marked.min.js"><\/script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"><\/script>
-  <style>
-    :root {
-      --bg-color: #fff;
-      --text-color: #24292e;
-      --link-color: #0366d6;
-      --border-color: #e1e4e8;
-      --code-bg-color: #f6f8fa;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg-color: #0d1117;
-        --text-color: #c9d1d9;
-        --link-color: #58a6ff;
-        --border-color: #30363d;
-        --code-bg-color: #161b22;
-      }
-    }
-    body {
-      font-family: Arial, sans-serif;
-      background-color: var(--bg-color);
-      color: var(--text-color);
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      height: 100vh;
-      margin: 0;
-      overflow: hidden;
-      visibility: hidden;
-    }
-    .container {
-      background-color: var(--bg-color);
-      padding: 20px;
-      box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
-      border-radius: 8px;
-      width: 88%;
-      height: 90%;
-      max-height: 90%;
-      max-width: 90%;
-      border: 1px solid var(--border-color);
-      display: flex;
-      flex-direction: column;
-      overflow: auto;
-      position: relative;
-    }
-    @media (max-width: 768px) {
-      body { overflow: auto; align-items: flex-start; padding: 10px 0; height: auto; min-height: 100vh; }
-      .container { width: 92%; height: auto; min-height: 90vh; max-height: none; padding: 12px; margin: auto; }
-    }
-    @media (prefers-color-scheme: dark) {
-      .container { box-shadow: 0 0 10px rgba(255, 255, 255, 0.1); }
-    }
-    textarea, input {
-      background-color: var(--bg-color);
-      color: var(--text-color);
-      border: 1px solid var(--border-color);
-      width: 100%;
-      margin-top: 10px;
-      border-radius: 4px;
-      padding: 10px;
-      box-sizing: border-box;
-      resize: none;
-    }
-    textarea { height: 250px; }
-    button {
-      background-color: var(--link-color);
-      color: #fff;
-      border: none;
-      padding: 10px;
-      cursor: pointer;
-      border-radius: 4px;
-      width: 100%;
-      margin-top: 5px;
-    }
-    button:hover { opacity: 0.8; }
-    #link {
-      margin-top: 20px;
-      cursor: pointer;
-      color: var(--link-color);
-      word-wrap: break-word;
-    }
-    #link:hover { text-decoration: underline; }
-    .markdown-body {
-      overflow-y: auto;
-      color: var(--text-color);
-      padding-right: 10px;
-      -webkit-overflow-scrolling: touch;
-    }
-    .markdown-body pre {
-      background-color: var(--code-bg-color);
-      position: relative;
-    }
-    .markdown-body pre:hover .copy-btn { opacity: 1; }
-    .copy-btn {
-      position: absolute;
-      top: 4px;
-      right: 8px;
-      width: 50px;
-      height: 24px;
-      background-color: var(--code-bg-color);
-      border: 1px solid var(--border-color);
-      color: var(--text-color);
-      border-radius: 4px;
-      cursor: pointer;
-      opacity: 0;
-      transition: opacity 0.3s;
-      font-size: 12px;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      transform: translateY(-6px);
-    }
-    .theme-toggle {
-      position: absolute;
-      top: 10px;
-      right: 10px;
-      cursor: pointer;
-      z-index: 1000;
-    }
-    .theme-toggle input { display: none; }
-    .theme-toggle label {
-      display: block;
-      width: 40px;
-      height: 20px;
-      background-color: #ccc;
-      border-radius: 20px;
-      position: relative;
-      transition: background-color 0.3s;
-    }
-    .theme-toggle label:before {
-      content: "\u2600\uFE0F";
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background-color: #fff;
-      position: absolute;
-      top: 2px;
-      left: 2px;
-      transition: transform 0.3s;
-      font-size: 10px;
-    }
-    .theme-toggle input:checked + label { background-color: #2196F3; }
-    .theme-toggle input:checked + label:before {
-      content: "\u{1F319}";
-      transform: translateX(20px);
-    }
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background-color: var(--bg-color); }
-    ::-webkit-scrollbar-thumb { background-color: var(--border-color); border-radius: 3px; }
-    ::-webkit-scrollbar-thumb:hover { background-color: #aaa; }
-    .notification {
-      position: fixed;
-      bottom: 20px;
-      left: 50%;
-      transform: translateX(-50%);
-      background-color: var(--link-color);
-      color: #fff;
-      padding: 10px 20px;
-      border-radius: 4px;
-      display: none;
-      z-index: 1000;
-    }
-    .form-group { margin-bottom: 15px; }
-    .info-container {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-top: 20px;
-      padding: 10px;
-      border-radius: 4px;
-      background-color: var(--code-bg-color);
-    }
-    .info-container p { margin: 0; font-size: 14px; color: var(--text-color); }
-    .info-container button { width: auto; padding: 5px 10px; margin-left: 10px; }
-    #markdown-container { box-shadow: 0 0 0 1px #ccc; padding: 10px; }
-  </style>
+  <style>${CSS}</style>
 </head>
 <body>
-  <div class="container">
-    <div class="theme-toggle">
-      <input type="checkbox" id="theme-toggle-checkbox">
-      <label for="theme-toggle-checkbox"></label>
+  <div class="main-card${isDocPage ? " doc-card" : ""}">
+    <div class="app-bar">
+      <div class="brand-group">
+        <div class="brand"><span class="brand-mark">${S.lock}</span><span>\u79D8\u5BC6\u6587\u6863</span></div>
+        ${isDocPage ? "" : '<p class="tagline">\u8BA9\u4F60\u7684\u79D8\u5BC6\u5728\u4E91\u7AEF\u98DE\u4E00\u4F1A\u513F</p>'}
+      </div>
+      <div class="theme-toggle">
+        <input type="checkbox" id="theme-toggle-checkbox" aria-label="\u591C\u95F4\u6A21\u5F0F">
+        <label for="theme-toggle-checkbox" title="\u5207\u6362\u65E5\u95F4/\u591C\u95F4\u6A21\u5F0F">${S.sun}${S.moon}</label>
+      </div>
     </div>
-    
-    ${pageContent}
-    
-    <script>
-      ${commonFunctions}
-      ${pageFunctions}
-      document.body.style.visibility = 'visible';
-    <\/script>
+    <div class="card-content">
+      ${content}
+    </div>
   </div>
+  ${isDocPage ? getDestroyOverlay(isError) : ""}
+  <footer class="footer"><p><span>\u79D8\u5BC6\u6587\u6863 - \u6781\u7B80\u3001<a href="https://github.com/fzxx/Cloudflare-Worker-Secret-doc" target="_blank" rel="noopener noreferrer">\u5F00\u6E90</a>\u7AEF\u5230\u7AEF\u52A0\u5BC6\u7684\u9605\u540E\u5373\u711A\u6587\u6863</span><span class="footer-meta">\xA9 \u98CE\u4E4B\u6687\u60F3 | v1.6</span></p></footer>
+  <script>${getCommon()}${funcs}document.body.style.visibility='visible';<\/script>
 </body>
 </html>`;
 }
 __name(renderHTML, "renderHTML");
 
-async function createDocument(request, env) {
-  const requestBody = await request.text();
-  if (new Blob([requestBody]).size > 100 * 1024) {
-    return new Response("", { status: 204, headers: { "Content-Type": "text/plain; charset=UTF-8" } });
-  }
-  const { markdown, views, expiration, usePasswordEncryption } = JSON.parse(requestBody);
+// src/handlers/document.js
+var createErrorResponse = /* @__PURE__ */ __name((errorMessage) => createErrorPage(errorMessage, renderHTML), "createErrorResponse");
+async function createDocument(payload, origin, env) {
+  const { markdown, views, expiration, usePasswordEncryption } = payload;
   const errorMessage = validateInput(markdown, views, expiration);
   if (errorMessage) {
     return createJSONResponse({ error: errorMessage }, 400);
   }
   const viewsInt = processViews(views, Config.Max_times);
   const expirationMs = processExpiration(expiration, Config.Max_countdown);
-  if (isNaN(viewsInt) || isNaN(expirationMs) || expirationMs <= 0) {
+  if (!Number.isFinite(viewsInt) || !Number.isFinite(expirationMs) || expirationMs <= 0) {
     return createJSONResponse({ error: "\u65E0\u6548\u7684\u53C2\u6570\u503C" }, 400);
   }
   const docId = await generateDocId(Config.Shareid_control);
-  await env.Worker_Secret_doc.put(docId, JSON.stringify({ markdown, views: viewsInt, expiration: expirationMs, usePasswordEncryption }));
-  const link = `${new URL(request.url).origin}/${Config.SharePath}/${generateDocIdWithCrc(docId)}`;
+  await env.Worker_Secret_doc.put(docId, JSON.stringify({
+    markdown,
+    views: viewsInt,
+    expiration: expirationMs,
+    usePasswordEncryption: Boolean(usePasswordEncryption)
+  }), { expiration: Math.ceil(expirationMs / 1e3) + 60 });
+  const link = `${origin}/${Config.SharePath}/${generateDocIdWithCrc(docId)}`;
   return createJSONResponse({ link });
 }
 __name(createDocument, "createDocument");
+var isDocumentExpired = /* @__PURE__ */ __name((data) => {
+  if (!data || typeof data.expiration !== "number" || typeof data.views !== "number") {
+    return { expired: true, reason: "INVALID_DATA" };
+  }
+  if (typeof data.markdown !== "string" || data.markdown === "") {
+    return { expired: true, reason: "INVALID_DATA" };
+  }
+  if (data.expiration <= 0 || !Number.isFinite(data.expiration)) {
+    return { expired: true, reason: "INVALID_DATA" };
+  }
+  if (Date.now() > data.expiration) {
+    return { expired: true, reason: "NOT_FOUND" };
+  }
+  return { expired: false };
+}, "isDocumentExpired");
+var decrementViews = /* @__PURE__ */ __name(async (data, docId, env) => {
+  if (data.views === -1) return;
+  data.views -= 1;
+  if (data.views <= 0) {
+    await env.Worker_Secret_doc.delete(docId);
+    return;
+  }
+  await env.Worker_Secret_doc.put(docId, JSON.stringify(data), {
+    expiration: Math.ceil(data.expiration / 1e3) + 60
+  });
+}, "decrementViews");
 async function getDocument(docIdWithCrc, env) {
   const docId = validateAndExtractDocId(docIdWithCrc);
   if (!docId) return createRedirectResponse();
   const value = await env.Worker_Secret_doc.get(docId);
   if (!value) {
-    return createHTMLResponse(renderHTML(ERROR_MESSAGES.NOT_FOUND, true, 0, true, 0, ""));
+    return createErrorResponse(ERROR_MESSAGES.NOT_FOUND);
   }
-  const data = JSON.parse(value);
-  if (isNaN(data.expiration) || data.expiration <= 0 || isNaN(data.views)) {
+  let data;
+  try {
+    data = JSON.parse(value);
+  } catch {
     await env.Worker_Secret_doc.delete(docId);
-    return createHTMLResponse(renderHTML(ERROR_MESSAGES.INVALID_DATA, true, 0, true, 0, ""));
+    return createErrorResponse(ERROR_MESSAGES.INVALID_DATA);
   }
-  if (Date.now() > data.expiration) {
+  const { expired, reason } = isDocumentExpired(data);
+  if (expired) {
     await env.Worker_Secret_doc.delete(docId);
-    return createHTMLResponse(renderHTML(ERROR_MESSAGES.NOT_FOUND, true, 0, true, 0, ""));
+    return createErrorResponse(ERROR_MESSAGES[reason]);
   }
-  if (data.views !== 0 && data.views !== -1) {
-    data.views -= 1;
-    if (data.views <= 0) {
-      await env.Worker_Secret_doc.delete(docId);
-    } else {
-      await env.Worker_Secret_doc.put(docId, JSON.stringify(data));
-    }
-  }
+  await decrementViews(data, docId, env);
   const remainingTime = Math.max(0, data.expiration - Date.now());
-  return createHTMLResponse(renderHTML(data.markdown, true, data.views, false, remainingTime, docIdWithCrc, data.usePasswordEncryption || false));
+  return createHTMLResponse(
+    renderHTML(data.markdown, true, data.views, false, remainingTime, docIdWithCrc, data.usePasswordEncryption || false)
+  );
 }
 __name(getDocument, "getDocument");
 async function deleteDocument(docIdWithCrc, env) {
   const docId = validateAndExtractDocId(docIdWithCrc);
-  if (!docId) return createJSONResponse({ success: false, error: "Invalid document ID" });
+  if (!docId) return createJSONResponse({ success: false, error: "Invalid document ID" }, 400);
   await env.Worker_Secret_doc.delete(docId);
   return createJSONResponse({ success: true });
 }
 __name(deleteDocument, "deleteDocument");
 
+// src/handlers/page.js
 var homePageCache = null;
 var homePageCacheTime = 0;
 function getHomePage() {
@@ -995,27 +620,49 @@ function getHomePage() {
 }
 __name(getHomePage, "getHomePage");
 
+// src/index.js
+var extractPathSegment = /* @__PURE__ */ __name((pathname, prefix) => {
+  if (!pathname.startsWith(prefix)) return null;
+  return pathname.slice(prefix.length);
+}, "extractPathSegment");
 async function handleRequest(request, env) {
-  const url = new URL(request.url);
-  const { pathname } = url;
-  if (request.method === "POST") {
-    const requestClone = request.clone();
-    if (!await verifyRequestSignature(requestClone)) {
+  try {
+    const url = new URL(request.url);
+    const { pathname } = url;
+    if (request.method === "POST") {
+      const declaredLength = Number(request.headers.get("content-length"));
+      if (Number.isFinite(declaredLength) && declaredLength > Config.MaxBodySize) {
+        return createJSONResponse({ error: "\u6587\u6863\u5185\u5BB9\u8FC7\u5927\uFF0C\u8BF7\u63A7\u5236\u5728 100000 \u5B57\u7B26\u4EE5\u5185" }, 413);
+      }
+      const body = await request.text();
+      if (body.length > Config.MaxBodySize) {
+        return createJSONResponse({ error: "\u6587\u6863\u5185\u5BB9\u8FC7\u5927\uFF0C\u8BF7\u63A7\u5236\u5728 100000 \u5B57\u7B26\u4EE5\u5185" }, 413);
+      }
+      const payload = await verifyRequestSignature(body, request.headers.get("X-Signature"));
+      if (!payload) {
+        return createForbiddenResponse();
+      }
+      if (pathname === "/submit") return await createDocument(payload, url.origin, env);
+      const deleteDocId = extractPathSegment(pathname, `/${Config.DeletePath}/`);
+      if (deleteDocId) {
+        return await deleteDocument(deleteDocId, env);
+      }
       return createForbiddenResponse();
     }
-    if (pathname === "/submit") return await createDocument(request, env);
-    if (pathname.startsWith(`/${Config.DeletePath}/`)) {
-      return await deleteDocument(pathname.replace(`/${Config.DeletePath}/`, ""), env);
+    if (request.method === "GET") {
+      if (pathname === "/") {
+        return getHomePage();
+      }
+      const shareDocId = extractPathSegment(pathname, `/${Config.SharePath}/`);
+      if (shareDocId) {
+        return await getDocument(shareDocId, env);
+      }
     }
-    return createForbiddenResponse();
+    return createRedirectResponse();
+  } catch (error) {
+    console.error("Request handling error:", error);
+    return createRedirectResponse();
   }
-  if (request.method === "GET" && pathname.startsWith(`/${Config.SharePath}/`)) {
-    return await getDocument(pathname.replace(`/${Config.SharePath}/`, ""), env);
-  }
-  if (request.method === "GET" && pathname === "/") {
-    return getHomePage();
-  }
-  return createRedirectResponse();
 }
 __name(handleRequest, "handleRequest");
 var index_default = {
@@ -1026,3 +673,4 @@ var index_default = {
 export {
   index_default as default
 };
+//# sourceMappingURL=index.js.map
